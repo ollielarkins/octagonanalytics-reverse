@@ -439,11 +439,19 @@ function radar(axes,series,max,size,labels){var n=axes.length,c=size/2,r=c-(labe
  return o+'</svg>'}
 
 function list(items,line,max){return '<div class="li">'+items.slice(0,max||items.length).map(function(x){return '<div class="row">'+line(x)+'</div>'}).join('')+'</div>'}
+function rmNext(n){return '<div class="tile" style="margin-bottom:14px"><div class="l">Next'+(n.at?' · '+esc(n.at):'')+'</div><div style="font-weight:500;margin-top:4px">'+esc(n.what)+'</div>'+(n.detail?'<div class="s">'+esc(n.detail)+'</div>':'')+'<div class="s" style="font-style:italic">'+esc(n.why||'')+'</div>'+(n.fixed?'':'<button class="btn btn-p" style="margin-top:10px" data-act="run:'+esc(n.cmd)+'">Put in chat</button>')+'</div>'}
+function rmRow(i){return '<span>'+(i.at?'<span style="color:var(--o-text-3)">'+esc(i.at)+'</span> ':'')+esc(i.what)+(i.detail?'<br><span style="font-size:12px;color:var(--o-text-3)">'+esc(i.detail)+'</span>':'')+'</span>'+(i.fixed?'':'<button class="btn btn-g" data-act="run:'+esc(i.cmd)+'">Go</button>')}
+function rmTargets(d){var t=(d.targets||[]).filter(function(r){return r.target!=null}),red=d.now&&d.now.dow>=3;if(!t.length)return '<div class="note">No weekly targets for this desk.</div>';
+ return '<div class="kpis">'+t.map(function(r){var sh=r.today_share,f=sh?Math.min(1,r.done_today/sh):1,bad=red&&r.behind;
+  return '<div class="kpi'+(sh&&r.done_today>=sh?' met':'')+'"><span class="l">'+esc(r.label)+'</span><span class="v">'+(sh?'<b>'+N(r.done_today)+'</b> of '+N(sh)+' today':'<b>Done</b>')+' · '+N(r.week)+'/'+N(r.target)+' week'+(r.likely_untagged?' · '+N(r.likely_untagged)+' untagged':'')+'</span><div class="bar"><i style="width:'+Math.round(100*f)+'%'+(bad?';background:var(--o-action)':'')+'"></i></div></div>'}).join('')+'</div>'}
+function alLine(x){var b=[[x.stage_moves,x.stage_moves+' stage move'+(x.stage_moves===1?'':'s')+(x.cv_sent?' ('+x.cv_sent+' CV sent)':'')],[x.calls,x.calls+' call'+(x.calls===1?'':'s')+' ('+x.calls_connected+' connected)'],[x.assignments,x.assignments+' assignment'+(x.assignments===1?'':'s')],[x.record_edits,x.record_edits+' record edit'+(x.record_edits===1?'':'s')],[x.jobs_deals_clients,x.jobs_deals_clients+' job/deal/client change'+(x.jobs_deals_clients===1?'':'s')],[x.notes,x.notes+' note'+(x.notes===1?'':'s')],[x.meetings,x.meetings+' meeting'+(x.meetings===1?'':'s')]].filter(function(y){return y[0]>0}).sort(function(a,b){return b[0]-a[0]}).map(function(y){return y[1]});
+ return (b.length?b.join(' · '):'Nothing logged')+(x.via_claude?' · '+x.via_claude+' via Claude':'')}
 var R={
 my_day:{title:function(d){return 'My day'},cap:function(d){return d.consultant?esc(d.consultant):''},
  sum:function(d){if(d.error)return '<div class="note" style="margin-top:0">'+(d.error==='consultant not found'?'This login has no recruiter desk, so there is no attention list.':esc(d.error))+(d.inbox_line?' '+esc(d.inbox_line):'')+'</div>';
   var ao=d.aging_offers||[],sl=(d.stalled||[]).slice().sort(function(a,b){return b.days-a.days});
   return tiles([['Aging offers',N(ao.length)],['Stalled',N(sl.length)],['Cold roles',N(d.cold_open_roles)],['Placed, last 7 days',N(d.placed_last_7d)]])
+   +(d.roadmap_line?'<div class="note" style="margin-top:10px">'+esc(d.roadmap_line)+' <button class="btn btn-g" data-act="run:/roadmap">Open roadmap</button></div>':'')
    +(ao.length||sl.length?'<div class="li" style="margin-top:12px">'+ao.slice(0,2).map(function(x){return '<div class="row"><span>'+esc(x.candidate)+' · '+esc(x.job_title)+'</span><span class="tag">Offer '+N(x.days)+'d</span></div>'}).join('')+sl.slice(0,3-Math.min(2,ao.length)).map(function(x){return '<div class="row"><span>'+esc(x.candidate)+' · '+esc(x.job_title)+'</span><span class="tag">'+esc(x.stage)+' '+N(x.days)+'d</span></div>'}).join('')+'</div>':'<div class="note">Nothing aging or stalled. '+N(d.active_in_play)+' in play.</div>')},
  full:function(d){if(d.error)return null;var ao=d.aging_offers||[],sl=(d.stalled||[]).slice().sort(function(a,b){return b.days-a.days});
   return tiles([['Aging offers',N(ao.length)],['Stalled',N(sl.length)],['Cold roles',N(d.cold_open_roles)],['Active in play',N(d.active_in_play)],['Placed, last 7 days',N(d.placed_last_7d)]])
@@ -565,6 +573,29 @@ team_insights:{title:function(){return 'Team insights'},cap:function(d){return w
   if((d.coach||[]).length)o+=sec('Coaching')+list(d.coach,function(c){return '<span style="display:block"><b style="font-weight:500">'+esc(c.name)+'</b>'+(c.behind&&c.behind.length?' <span class="m">behind on '+c.behind.map(function(x){return esc(String(x).replace(/_/g,' '))}).join(', ')+'</span>':'')+'<br><span class="m">'+(c.suggestions||[]).slice(0,3).map(esc).join(' · ')+'</span></span>'});
   if((d.onboarding||[]).length)o+=sec('Onboarding')+tbl([['Person',function(x){return esc(x.name)}],['Steps done',function(x){return N(x.done)+' / 7'},1],['Next step',function(x){return esc(x.next_step)}]],d.onboarding);
   return o}}
+,
+// 3.108.0: /roadmap. The Code-tab panel's plan, as a widget: next step, today's share of each target, the day by slot.
+roadmap:{title:function(){return 'Roadmap'},cap:function(d){return esc(d.consultant||'')+(d.slot?' · '+esc(d.slot.time)+' '+esc(d.slot.title):'')},
+ sum:function(d){if(d.error)return '<div class="note" style="margin-top:0">'+esc(d.message||d.error)+'</div>';
+  var o='';if(d.next)o+=rmNext(d.next);else o+='<div class="note" style="margin-top:0">Nothing pressing right now.</div>';
+  o+=rmTargets(d);if(d.hint)o+='<div class="note">'+esc(d.hint)+'</div>';
+  var up=(d.carried||[]).concat(d.now_items||[]).filter(function(i){return !i.more}).slice(0,3);
+  if(up.length)o+=sec('Also now')+list(up,rmRow);return o},
+ full:function(d){if(d.error)return null;var o=d.next?rmNext(d.next):'';o+=sec('Today')+rmTargets(d)+(d.hint?'<div class="note">'+esc(d.hint)+'</div>':'');
+  if((d.carried||[]).length)o+=sec('Left from earlier')+list(d.carried,rmRow);
+  if((d.now_items||[]).length)o+=sec('This slot',d.slot?esc(d.slot.time):'')+list(d.now_items,rmRow);
+  (d.later||[]).forEach(function(g){o+=sec(esc(g.title),esc(g.slot))+list(g.items,rmRow)});
+  if((d.done_today||[]).length)o+=sec('Done today')+list(d.done_today,function(x){return '<span>'+esc(x.summary)+(x.record?' <span style="color:var(--o-text-3)">'+esc(x.record)+(x.context?' · '+esc(x.context):'')+'</span>':'')+'</span><span class="tag">'+esc(x.time||'')+(x.via==='claude'?' · via Claude':'')+'</span>'});
+  if(d.partial)o+='<div class="note">'+esc(d.partial)+'</div>';return o}},
+// 3.107.0/3.108.0: the audit trail, Dale and Ollie only (the server refuses anyone else).
+activity_log:{title:function(){return 'Audit trail'},cap:function(d){var w=d.window||{};return esc(String(w.from_uk||'').slice(0,10))+(d.period==='this_week'||d.period==='last_week'||d.period==='custom'?' – '+esc(String(w.to_uk||'').slice(0,10))+' excl.':'')},
+ sum:function(d){var p=d.by_person||[],busy=p.filter(function(x){return x.total>0}),quiet=p.filter(function(x){return !x.total&&!x.left}),t=d.totals||{};
+  return tiles([['Actions',N(t.events)],['People active',N(busy.length)],['Nothing logged',N(quiet.length)],['Via Claude',N(t.via_claude)]])
+   +list(busy.slice(0,5),function(x){return '<span>'+who(x)+'<br><span style="font-size:12px;color:var(--o-text-3)">'+esc(alLine(x))+'</span></span><span class="tag">'+N(x.total)+(x.last_uk?' · '+esc(String(x.last_uk).slice(-5)):'')+'</span>'})
+   +more(busy,5,'people')+(quiet.length?'<div class="note">Nothing logged: '+quiet.map(function(x){return esc(x.name)}).join(', ')+'.</div>':'')},
+ full:function(d){var p=d.by_person||[];return R.activity_log.sum(d)+sec('By person')+tbl([['Person',nm],['Total',function(x){return N(x.total)},1],['Stage moves',function(x){return N(x.stage_moves)+(x.cv_sent?' ('+N(x.cv_sent)+' CV)':'')},1],['Calls',function(x){return N(x.calls)+' ('+N(x.calls_connected)+')'},1],['Edits',function(x){return N(x.record_edits)},1],['Jobs/deals',function(x){return N(x.jobs_deals_clients)},1],['Notes',function(x){return N(x.notes)},1],['Meetings',function(x){return N(x.meetings)},1],['Via Claude',function(x){return N(x.via_claude)},1],['Last',function(x){return esc(x.last_uk||'—')}]],p)
+  +sec('Latest')+list(d.latest||[],function(x){return '<span>'+esc(x.who)+': '+esc(x.summary)+(x.record?' <span style="color:var(--o-text-3)">'+esc(x.record)+(x.context?' · '+esc(x.context):'')+'</span>':'')+'</span><span class="tag">'+esc(x.time_uk||'')+(x.via==='claude'?' · via Claude':'')+'</span>'})
+  +(d.not_covered?'<div class="note">Not covered: '+esc(d.not_covered)+'</div>':'')}}
 };
 window.OCT={name:'octagon-report',title:'Octagon',full:true,
 accept:function(d){return !!(d&&d._view&&R[d._view.tool])},
@@ -577,7 +608,8 @@ render:function(d,ctx){var r=R[d._view.tool],full=ctx.mode==='fullscreen',body;
 act:function(name,d,api){
  if(name.indexOf('ask:')===0){var who=name.slice(4),t=d._view.tool;var text=t==='match_candidates'?'What next with '+who+' from these matches?':'It is '+who+'.';
   try{api.app.sendMessage({role:'user',content:[{type:'text',text:text}]})}catch(e){}return}
- if(name.indexOf('open:')===0){try{api.app.openLink({url:name.slice(5)})}catch(e){}return}}};
+ if(name.indexOf('open:')===0){try{api.app.openLink({url:name.slice(5)})}catch(e){}return}
+ if(name.indexOf('run:')===0){try{api.app.sendMessage({role:'user',content:[{type:'text',text:name.slice(4)}]})}catch(e){}return}}};
 `;
 
 // ---- Mixed read/write tools: read views + the confirm card in one widget ----------------------
