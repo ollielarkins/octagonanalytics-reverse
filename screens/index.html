@@ -120,10 +120,10 @@ body{font-family:'Poppins',system-ui,'Segoe UI',Arial,sans-serif;color:var(--ink
 
 /* This week */
 .wk{flex:1;display:grid;grid-template-columns:repeat(4,1fr);grid-auto-rows:1fr;gap:18px;min-height:0}
-.w{padding:14px 22px;display:flex;flex-direction:column;justify-content:space-between}
+.w{padding:12px 22px;display:flex;flex-direction:column;justify-content:space-between}
 .w .top{display:flex;align-items:center;gap:12px;margin-bottom:2px}
 .w .nm{font-size:20px;font-weight:600;color:var(--navy-800);line-height:1.2}
-.kpi{display:grid;grid-template-columns:122px 1fr 64px;align-items:center;gap:12px;font-size:15px;line-height:1.25;color:var(--muted);margin-top:4px}
+.kpi{display:grid;grid-template-columns:122px 1fr 64px;align-items:center;gap:12px;font-size:15px;line-height:1.2;color:var(--muted);margin-top:2px}
 .kpi b{font-size:18px;color:var(--navy-800);text-align:right}
 .kpi b.hit{color:var(--teal-700)}
 
@@ -189,7 +189,7 @@ body{font-family:'Poppins',system-ui,'Segoe UI',Arial,sans-serif;color:var(--ink
    this file: the page is public. Revoke a key by setting revoked_at in screen_keys.
    ========================================================================= */
 const FEED_URL = "https://kzcmssldvtjnbwwunuwm.supabase.co/functions/v1/screens-feed";
-const REFRESH_MS = 5 * 60 * 1000;   // fetch new numbers every 5 minutes
+const REFRESH_MS = 60 * 1000;       // fetch new numbers every minute (the feed caches for 60s, so more TVs cost nothing)
 const SLIDE_MS = 15000;             // time on each slide
 const SHOW_LEAVERS = true;          // leavers stay on the boards tagged LEFT; false hides them
 
@@ -322,13 +322,13 @@ function sOffers(){
 
 function sWeek(){
   const t = F.week_totals;
-  const h = hero("This week so far", "Team activity", [[t.cv_sent, "CVs sent"], [t.interview_request, "Interview requests"], [t.first_interview, "1st interviews"], [t.bd_calls, "BD calls"], [t.client_calls, "Client calls"], [t.placed, "Placed"]]);
+  const h = hero("This week so far", "Team activity", [[t.cv_sent, "CVs sent"], [t.interview_request, "Interview requests"], [t.first_interview, "1st interviews"], [t.bd_calls, "BD calls"], [t.client_calls, "Client calls"], [t.offered, "Offers"], [t.placed, "Placed"]]);
   const list = F.week.slice(0, 12);
   if(!list.length) return h + `<div class="body"><div class="empty">No activity logged yet this week</div></div>`;
   const kpi = (label, a, tgt, k, d) => `<div class="kpi"><span>${label}</span><div class="track"><i class="${tgt && a >= tgt ? "t" : ""}" style="width:${tgt ? Math.min(100, a/tgt*100) : Math.min(100, a*8)}%;animation-delay:${d}s"></i></div><b class="num${tgt && a >= tgt ? " hit" : ""}">${a}${tgt ? `/${tgt}` : ""}</b></div>`;
   const cards = list.map((p, k) => `
     <div class="card bar w"><div class="top">${av(p.name, 40)}<div class="nm">${nm(p.name)}</div></div>
-      <div>${kpi("CVs sent", p.cv_sent, p.cv_sent_target, k, .2+k*.04)}${kpi("IV requests", p.interview_request, p.interview_request_target, k, .25+k*.04)}${kpi("1st interviews", p.first_interview, p.first_interview_target, k, .3+k*.04)}${kpi("BD calls", p.bd_calls, p.bd_calls_target, k, .35+k*.04)}${kpi("Client calls", p.client_calls, p.client_calls_target, k, .4+k*.04)}</div></div>`).join("");
+      <div>${kpi("CVs sent", p.cv_sent, p.cv_sent_target, k, .2+k*.04)}${kpi("IV requests", p.interview_request, p.interview_request_target, k, .25+k*.04)}${kpi("1st interviews", p.first_interview, p.first_interview_target, k, .3+k*.04)}${kpi("BD calls", p.bd_calls, p.bd_calls_target, k, .35+k*.04)}${kpi("Client calls", p.client_calls, p.client_calls_target, k, .4+k*.04)}${kpi("Offers", p.offered, null, k, .45+k*.04)}</div></div>`).join("");
   return h + `<div class="body"><div class="wk">${cards}</div></div>`;
 }
 
@@ -363,7 +363,7 @@ const SLIDES = [
   ["Year to date", sYTD], ["This quarter", sQuarter], ["Offers", sOffers], ["This week", sWeek],
   ["Placements", sPlaced], ["New roles", sRoles], ["Values", sValues], ["Pitching", sPitch],
 ];
-let cur = -1;
+let cur = -1, rot = null;
 function next(){
   cur = (cur + 1) % SLIDES.length;
   const box = document.getElementById("slides");
@@ -399,7 +399,18 @@ async function init(){
   document.getElementById("tabs").innerHTML = SLIDES.map(([n]) => `<span class="tab">${n}</span>`).join("");
   const r = REMINDERS.map(t => `<span>${esc(t)}</span>`).join("");
   document.getElementById("run").innerHTML = r + r;
-  const poll = async () => { const f = await loadFeed(); if(f){ F = f; } };
+  // A placement the screen hasn't shown before jumps straight to the Placements slide and holds it
+  // for two turns, so a new one is on screen within a minute of reaching Octagon.
+  const pkey = p => [p.consultant, p.role, p.client, p.date].join("|");
+  let seen = null;
+  const poll = async () => {
+    const f = await loadFeed(); if(!f) return;
+    F = f;
+    const keys = (f.placements || []).map(pkey);
+    const fresh = seen && keys.some(k => !seen.has(k));
+    seen = new Set(keys);
+    if(fresh && rot){ cur = SLIDES.findIndex(([n]) => n === "Placements") - 1; next(); clearInterval(rot); setTimeout(() => { rot = setInterval(next, SLIDE_MS); }, SLIDE_MS); }
+  };
   await poll();
   setInterval(poll, REFRESH_MS);
   // Wait for the first good feed before starting the rotation; keep retrying every 30 seconds
@@ -414,7 +425,7 @@ async function init(){
     cur = pin - 2; next(); return;
   }
   next();
-  setInterval(next, SLIDE_MS);
+  rot = setInterval(next, SLIDE_MS);
 }
 init();
 </script>
