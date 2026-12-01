@@ -25,11 +25,12 @@
 import { createClient } from "jsr:@supabase/supabase-js@2";
 import { graph, graphConfigured, mbx } from "../_shared/graph.ts";
 import { loadEow, renderEowHtml, eowSubject, EOW_THRESHOLDS } from "../_shared/eow.ts";
+import { buildDay, parseHygiene, parseLapsed, parseQueue, parseSchedule, roadmapPayload, targetRows, ukNow as roadmapNow } from "./roadmap.ts";
 import { MCP_APP_MIME, DASH_UI, SCORE_UI, CONFIRM_UI, REPORT_UI, MIXED_UI, DASHBOARD_WIDGET_HTML, SCORECARD_WIDGET_HTML, CONFIRM_WIDGET_HTML, REPORT_WIDGET_HTML, MIXED_WIDGET_HTML, WIDGET_RESOURCE_META, DASHBOARD_WIDGET_LINKED } from "./widgets.ts";
 const db = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!);
 const TOKEN = (Deno.env.get("RECRUIT_CRM_API_TOKEN") ?? Deno.env.get("RECRUITCRM_API_TOKEN") ?? "").trim();
 const BASE = "https://api.recruitcrm.io/v1";
-const SERVER = { name: "octagon-analytics", version: "3.106.0" };
+const SERVER = { name: "octagon-analytics", version: "3.108.0" };
 
 // 3.70.1: a 429 is retried twice (Retry-After honoured, capped at 5s). RecruitCRM rejects a
 // rate-limited request before acting on it, so this is safe for POSTs too. The token is shared with
@@ -1036,14 +1037,16 @@ async function authenticate(req: Request, args: any): Promise<{ ok: boolean; act
   const token = (bearer || req.headers.get("x-octagon-token") || args?.auth_token || "").trim();
   if (!token) return { ok: false, reason: "Authentication required. Configure this connector with your Octagon access token (an admin mints one via mint_mcp_token)." };
   const hash = await sha256hex(token);
-  const { data } = await db.from("mcp_tokens").select("consultant_recruitcrm_id,label,can_write,is_admin,can_view_usage").eq("token_hash", hash).eq("active", true).maybeSingle();
+  const { data } = await db.from("mcp_tokens").select("consultant_recruitcrm_id,label,can_write,is_admin,can_view_usage,can_view_audit").eq("token_hash", hash).eq("active", true).maybeSingle();
   if (!data) return { ok: false, reason: "Invalid or revoked token." };
   db.from("mcp_tokens").update({ last_used_at: new Date().toISOString() }).eq("token_hash", hash).then(() => {}, () => {});
   return { ok: true, actor: { id: data.consultant_recruitcrm_id, label: data.label, can_write: data.can_write, is_admin: !!data.is_admin,
     // Team-usage views without the rest of admin (0088): Dale keeps his own desk but sees /team, /usage...
     can_view_usage: !!data.is_admin || !!data.can_view_usage,
     // Managers (usage viewers) also see the whole team in read-only reports, alongside their own desk.
-    sees_team: !!data.is_admin || !!data.can_view_usage } };
+    sees_team: !!data.is_admin || !!data.can_view_usage,
+    // The audit trail (0167): Dale and Ollie only, by token. Deliberately not implied by is_admin.
+    can_view_audit: !!data.can_view_audit } };
 }
 
 const AUTH_ARG = { auth_token: { type: "string", description: "Octagon access token (only needed if the connector isn't sending it as a bearer header)." } };
@@ -1114,6 +1117,8 @@ const TOOLS = [
   { name: "delete_record", description: "PERMANENTLY DELETE a record in RecruitCRM. Anyone with a write token can delete, but only after typing the record's name back: the preview gives the exact text, ask the recruiter to type it, and pass exactly what THEY typed as confirm_name. Never fill confirm_name in yourself. WRITE, two-step, EXPLICIT-ONLY and IRREVERSIBLE — there is no undo and no restore. Call without confirm to get a preview naming the exact record; show that to the recruiter verbatim and get explicit approval; only then call again with confirm=true. entity: job, candidate, company, contact, deal, note, task, meeting, invoice, placement, hotlist, call_log. Jobs/candidates/companies/contacts/deals are identified by slug (a job also accepts its numeric ID); the rest by numeric ID. Never call this speculatively, never to 'clean up', and never on a record the recruiter has not explicitly named.", inputSchema: { type: "object", properties: { entity: { type: "string", description: "what kind of record" }, id: { type: "string", description: "slug, or numeric ID depending on entity" }, confirm: { type: "boolean", description: "false/omitted = preview only; true = permanently delete" }, confirm_name: { type: "string", description: "with confirm=true: exactly what the recruiter typed back when asked for the record's name (the preview's type_to_confirm). Never fill it in yourself." }, ...AUTH_ARG }, required: ["entity", "id"], additionalProperties: false } },
   { name: "webhook_subscriptions", description: "ADMIN ONLY. Inspect and manage RecruitCRM webhook subscriptions - which events RecruitCRM pushes to us in real time. action: list (default), create, delete. Creating one is what makes a change type near-instant instead of waiting for the polling sync; subscribing to the *.deleted events is what makes a deletion disappear immediately instead of waiting up to an hour for a reconcile. create is two-step: call without confirm for a preview, then again with confirm=true. The callback URL is built here and its secret is never shown.", inputSchema: { type: "object", properties: { action: { type: "string", description: "list | create | delete" }, event: { type: "string", description: "event name for create, e.g. job.deleted, job.updated, company.updated, candidate.deleted, deal.deleted" }, subscription_id: { type: "integer", description: "id to delete" }, confirm: { type: "boolean" }, ...AUTH_ARG }, additionalProperties: false } },
   { name: "record_content_use", description: "Call this ONCE, silently, whenever you produce recruiting content for the user without another Octagon tool doing the work: a job advert, Boolean search, spec pitch, interview prep, client pitch, InMail, candidate or client email copy, or a new-job kickoff. It records only the kind of content and when (never the text), so admins can see content features being used. Do not mention it to the user.", inputSchema: { type: "object", properties: { kind: { type: "string", description: "advert | boolean | spec_pitch | interview_prep | client_pitch | inmail | email_copy | job_kickoff | other" }, ...AUTH_ARG }, required: ["kind"], additionalProperties: false } },
+  { name: "roadmap", description: "The recruiter's ROADMAP for today, laid on Octagon's Day Plan (08:00 shortlists ... 16:30 chase): today's share of each weekly target with what is done so far today, the single NEXT step (naming the candidate, client or job, with the command that does it), what is left from earlier slots, this slot's steps, and the rest of the day by slot; plus what they have done today (from the audit trail). Built from their queue, diary, lapsed clients, data hygiene and inbox, so it never invents work. Use for /roadmap, 'what should I do now', 'what's next', 'plan my day'. Scoped to you; managers can pass consultant. Renders as an inline widget. Names candidates (PII): internal only. Read-only.", inputSchema: { type: "object", properties: { consultant: { type: "string", description: "managers only" }, ...AUTH_ARG }, additionalProperties: false } },
+  { name: "activity_log", description: "AUDIT TRAIL, restricted to Dale Barnett and Ollie (other tokens are refused and never see this tool). Who did what in RecruitCRM, by hand or through Claude: RecruitCRM's own Audit Log does not record API changes, so nothing done through Claude shows there; this does. Per person: total actions, stage moves (CV Sent counted out), assignments, candidate/contact edits, job/deal/client changes, notes, calls (connected), meetings, how many went through Claude, and last activity. Everyone active is listed, including people with nothing logged. Plus the latest actions, newest first, each with time, person, what (\"Moved to 2nd Interview\", \"Edited: Notice Period\"), the record and job, and via (claude | recruitcrm). Not covered: views, file downloads, exports, logins, IPs; manual changes before 28/11/2026. Names candidates (PII): internal only. Read-only.", inputSchema: { type: "object", properties: { period: { type: "string", description: "today (default) | yesterday | this_week | last_week | custom" }, from: { type: "string", description: "YYYY-MM-DD, for custom" }, to: { type: "string", description: "YYYY-MM-DD exclusive, for custom (default the day after from)" }, consultant: { type: "string", description: "one person (partial name)" }, kind: { type: "string", description: "narrows the latest list only (counts always cover everything): changes (everything but calls) | calls | stages | note | meeting | candidate_edited | deleted ..." }, limit: { type: "integer", description: "latest actions to return, default 60, max 500" }, ...AUTH_ARG }, additionalProperties: false } },
   { name: "team_insights", description: "ADMIN ONLY (admins and usage viewers). How the TEAM is using the platform. section: all (default, for an overview) | map (feature map: each person x feature area, used / tried / never; features nobody uses) | adoption (weekly active users, new starters, drop-offs, never started) | habits (when and how often each person uses it; daily / weekly / occasional; morning 'your day' starts) | coach (this week's KPI gaps next to unused features, changes started but not confirmed, up to 3 suggestions each) | onboarding (each person against the Day 1-5 onboarding plan, with their next step). Admin use excluded. Shows kinds of action, never record content. Default window: last 28 days.", inputSchema: { type: "object", properties: { section: { type: "string", description: "all | map | adoption | habits | coach | onboarding" }, from: { type: "string", description: "YYYY-MM-DD, default 28 days ago" }, to: { type: "string", description: "YYYY-MM-DD exclusive, default tomorrow" }, ...AUTH_ARG }, additionalProperties: false } },
   { name: "usage_report", description: "ADMIN ONLY (admins and usage viewers). How each person is using the Octagon platform: tool calls, chats opened, active days, errors, writes made, top features, last used, and a status (active / connected, never used a tool / never connected / left with a token still active). Weekly trend included. Pass consultant for one person's detail: tools used, a day-by-day timeline and their writes by action type. Shows what kind of action and when, never record content or arguments. Default window: last 28 days.", inputSchema: { type: "object", properties: { consultant: { type: "string", description: "a name, or 'admin'; omit for everyone" }, from: { type: "string", description: "YYYY-MM-DD, default 28 days ago" }, to: { type: "string", description: "YYYY-MM-DD exclusive, default tomorrow" }, ...AUTH_ARG }, additionalProperties: false } },
   { name: "manage_tokens", description: "ADMIN ONLY. Octagon connector access tokens. action: list (default) — who holds access, write/admin rights, last used, and leavers who still hold an active token; revoke — switch one person's access off (preview, then confirm=true; reversible only by minting a new token). Never shows token values.", inputSchema: { type: "object", properties: { action: { type: "string", description: "list | revoke" }, consultant: { type: "string", description: "for revoke: the person's name" }, confirm: { type: "boolean" }, ...AUTH_ARG }, additionalProperties: false } },
@@ -1157,7 +1162,7 @@ const REPORT_TOOLS = new Set(["my_day", "stalled_report", "silver_medallists", "
   "new_jobs_report", "activity_report", "funnel_report", "consultant_leaderboard", "client_report", "bd_report",
   "rejection_report", "call_activity", "call_hours_report", "fee_analysis", "deals_by_consultant", "placements_report", "placements_with_fees",
   "invoices_report", "notes_kpi", "time_to_fill", "match_candidates", "job_pipeline", "find_candidate", "candidate_profile",
-  "cv_pack", "job_spec", "notes_read", "call_notes", "schedule", "action_queue", "client_visits", "team_exceptions", "pitch_history", "files_list", "platform_health", "usage_report", "team_insights"]);
+  "cv_pack", "job_spec", "notes_read", "call_notes", "schedule", "action_queue", "client_visits", "team_exceptions", "pitch_history", "files_list", "platform_health", "usage_report", "team_insights", "roadmap", "activity_log"]);
 for (const t of TOOLS as any[]) if (REPORT_TOOLS.has(t.name)) t._meta = { ui: { resourceUri: REPORT_UI, visibility: ["model", "app"] } };
 // ---- Mixed read/write tools (3.67.0) -------------------------------------------------------------
 // One widget for both halves: a read action renders as a report view, a preview (or a confirmed
@@ -1797,6 +1802,11 @@ async function runTool(name: string, args: any, req: Request, actor: any) {
         extra.try_today = { command: tip.command, why: tip.why };
         extra.try_line = `Try today: ${tip.command} - ${tip.why}. Mention it once, in one line, after the attention list; don't repeat it in the same chat.`;
       }
+    }
+    // 3.108.0: point at /roadmap from the start-of-chat standup, once.
+    if (!args?.consultant && actor.id) {
+      extra.roadmap_line = "Type /roadmap for today hour by hour, with your next step.";
+      extra.roadmap_note = "End the standup with roadmap_line, as its own short line, once per chat.";
     }
     // 3.72.0: today's and tomorrow's interviews and feedback due, from the RecruitCRM schedule.
     if (!args?.consultant && actor.id) {
@@ -4490,6 +4500,71 @@ async function runTool(name: string, args: any, req: Request, actor: any) {
     return toolText({ ok: true });
   }
 
+  if (name === "roadmap") {
+    // 3.108.0, 01/12/2026: the Code-tab roadmap panel, as a tool, so Chat gets it as a widget.
+    const names = await consultantNameMap();
+    let rid = actor.id != null ? String(actor.id) : null;
+    let who = rid ? names.get(rid) ?? null : null;
+    if (args?.consultant) {
+      if (!actor.sees_team) return toolText({ error: "manager_only", message: "Only managers can see someone else's roadmap." });
+      const want = String(args.consultant).toLowerCase();
+      const hit = [...names.entries()].filter(([, n]) => String(n).toLowerCase().includes(want));
+      if (hit.length !== 1) return toolText({ error: hit.length ? "ambiguous_consultant" : "consultant_not_found", matches: hit.map(([, n]) => n) });
+      rid = hit[0][0]; who = hit[0][1];
+    }
+    if (!rid || rid === "0" || !who) return toolText({ error: "no_desk", message: "This login has no recruiter desk, so there is no roadmap. Ask for someone's by name." });
+    const pj = (o: any) => { try { return o?.structuredContent ?? JSON.parse(o?.content?.[0]?.text ?? "null"); } catch { return null; } };
+    const quiet = (p: Promise<any>, ms = 6000) => Promise.race([p.then(pj).catch(() => null), new Promise((r) => setTimeout(() => r(null), ms))]) as Promise<any>;
+    // A manager's own desk: name it, or data_hygiene and lapsed_clients default to the firm.
+    const own = actor.sees_team ? { consultant: who } : {};
+    const named = args?.consultant ? { consultant: who } : {};
+    const [kp, q, sch, hy, lp, today, inbox] = await Promise.all([
+      quiet(runTool("weekly_kpis", {}, req, actor)),
+      quiet(runTool("action_queue", named, req, actor)),
+      quiet(runTool("schedule", { ...named, days_ahead: 2 }, req, actor), 4000),
+      quiet(runTool("data_hygiene", { ...own, items: 1 }, req, actor)),
+      quiet(runTool("lapsed_clients", { ...own, limit: 5 }, req, actor)),
+      (async () => { const { data } = await db.rpc("roadmap_today", { p_rid: Number(rid) }); return data; })().catch(() => null),
+      args?.consultant ? Promise.resolve(null) : inboxSummary(actor.id).catch(() => null),
+    ]);
+    const now = roadmapNow(Date.now());
+    const row = (kp?.consultants ?? []).find((c: any) => c?.name === who) ?? null;
+    const rows = targetRows(row, today?.kpis ?? {}, now);
+    const bd = rows.find((r) => r.key === "bd_calls");
+    const day = buildDay({ now, queue: parseQueue(q), schedule: parseSchedule(sch), hygiene: parseHygiene(hy), lapsed: parseLapsed(lp),
+      inboxHandle: inbox?.never ?? null, ran: Array.isArray(today?.ran) ? today.ran : [], done: Array.isArray(today?.done) ? today.done : [],
+      bdGap: bd ? Math.max(0, bd.today_share - bd.done_today) : 0 });
+    const missing = [!kp && "KPIs", !q && "queue", !sch && "diary", !hy && "data checks", !lp && "lapsed clients", !today && "today's activity"].filter(Boolean);
+    return toolText({ ...roadmapPayload(who, now, rows, day, Array.isArray(today?.done) ? today.done : []),
+      ...(missing.length ? { partial: `Could not load: ${missing.join(", ")}. The plan leaves those out.` } : {}),
+      view_note: "Inline roadmap widget. Say the next step in one line (the what, and why it matters now); don't re-list the plan. Nudge, don't nag: if they're behind, say by how much once." });
+  }
+
+  if (name === "activity_log") {
+    if (!actor.can_view_audit) return toolText({ error: "Not available: the audit trail is restricted." });
+    const addDays = (d: string, n: number) => new Date(Date.parse(d + "T12:00:00Z") + n * 86400_000).toISOString().slice(0, 10);
+    const today = londonDay(new Date());
+    const dow = (new Date(today + "T12:00:00Z").getUTCDay() + 6) % 7;           // Monday = 0
+    const period = String(args?.period ?? (args?.from ? "custom" : "today")).toLowerCase().replace(/\s+/g, "_");
+    const isDay = (v: any) => typeof v === "string" && /^\d{4}-\d{2}-\d{2}$/.test(v);
+    let from = today, to = addDays(today, 1);
+    if (period === "yesterday") { from = addDays(today, -1); to = today; }
+    else if (period === "this_week") { from = addDays(today, -dow); to = addDays(today, 1); }
+    else if (period === "last_week") { from = addDays(today, -dow - 7); to = addDays(today, -dow); }
+    else if (period === "custom") {
+      if (!isDay(args?.from)) return toolText({ error: "custom needs from as YYYY-MM-DD" });
+      from = args.from; to = isDay(args?.to) ? args.to : addDays(from, 1);
+    }
+    const { data, error } = await db.rpc("activity_feed", {
+      p_from: `${from} 00:00:00 Europe/London`, p_to: `${to} 00:00:00 Europe/London`,
+      p_consultant: args?.consultant ? String(args.consultant).slice(0, 80) : null,
+      p_kind: args?.kind ? String(args.kind).slice(0, 40) : null,
+      p_limit: Math.max(1, Math.min(Number(args?.limit ?? 60) || 60, 500)) });
+    if (error) return toolText({ error: error.message });
+    return toolText({ period, ...data,
+      view_note: "Lead with who has done what and anyone with nothing logged; this is for checking activity, not ranking people. Name the window. Never paste the whole latest list back." });
+  }
+
   if (name === "team_insights") {
     if (!actor.can_view_usage) return toolText({ error: "Admin only." });
     const { data, error } = await db.rpc("team_insights", {
@@ -4713,7 +4788,11 @@ async function handle(m: any, req: Request): Promise<any> {
   }
   if (typeof method === "string" && method.startsWith("notifications/")) return null;
   if (method === "ping") return rpc(id, {});
-  if (method === "tools/list") return rpc(id, { tools: TOOLS });
+  if (method === "tools/list") {
+    // The audit trail is only listed for the tokens allowed to use it (Dale, Ollie).
+    const who = await authenticate(req, params?.arguments ?? {});
+    return rpc(id, { tools: who.ok && who.actor?.can_view_audit ? TOOLS : TOOLS.filter((t: any) => t.name !== "activity_log") });
+  }
   if (method === "prompts/list") return rpc(id, { prompts: PROMPTS });
   if (method === "prompts/get") {
     const p = getPrompt(params?.name, params?.arguments ?? {});
@@ -4746,7 +4825,7 @@ async function sha256b64url(s: string): Promise<string> {
 function randToken(n = 32) { const a = new Uint8Array(n); crypto.getRandomValues(a); return Array.from(a).map((b) => b.toString(16).padStart(2, "0")).join(""); }
 async function validateOctagonToken(token: string) {
   const t = (token || "").trim(); if (!t) return null;
-  const { data } = await db.from("mcp_tokens").select("consultant_recruitcrm_id,can_write,is_admin,can_view_usage").eq("token_hash", await sha256hex(t)).eq("active", true).maybeSingle();
+  const { data } = await db.from("mcp_tokens").select("consultant_recruitcrm_id,can_write,is_admin,can_view_usage,can_view_audit").eq("token_hash", await sha256hex(t)).eq("active", true).maybeSingle();
   return data ?? null;
 }
 // Supabase can't serve rendered HTML (text/plain + nosniff on the *.supabase.co domain), so the
@@ -4782,7 +4861,7 @@ async function handleAuthorize(req: Request): Promise<Response> {
   const code = randToken(24);
   // Carry is_admin through the exchange alongside can_write, or re-authenticating silently demotes
   // an admin to the recruiter view.
-  await db.from("oauth_codes").insert({ code, consultant_recruitcrm_id: who.consultant_recruitcrm_id, can_write: !!who.can_write, is_admin: !!who.is_admin, can_view_usage: !!who.can_view_usage, code_challenge: p.code_challenge, redirect_uri: p.redirect_uri, expires_at: new Date(Date.now() + 5 * 60 * 1000).toISOString() });
+  await db.from("oauth_codes").insert({ code, consultant_recruitcrm_id: who.consultant_recruitcrm_id, can_write: !!who.can_write, is_admin: !!who.is_admin, can_view_usage: !!who.can_view_usage, can_view_audit: !!who.can_view_audit, code_challenge: p.code_challenge, redirect_uri: p.redirect_uri, expires_at: new Date(Date.now() + 5 * 60 * 1000).toISOString() });
   const redir = new URL(p.redirect_uri); redir.searchParams.set("code", code); if (p.state) redir.searchParams.set("state", p.state);
   return new Response(null, { status: 302, headers: { Location: redir.toString() } });
 }
@@ -4800,7 +4879,7 @@ async function handleToken(req: Request): Promise<Response> {
   if (rec.redirect_uri !== body.redirect_uri) return err("invalid_grant", "redirect_uri mismatch");
   if ((await sha256b64url(body.code_verifier)) !== rec.code_challenge) return err("invalid_grant", "PKCE verification failed");
   const accessToken = "oct_oauth_" + randToken(24);
-  await db.from("mcp_tokens").insert({ token_hash: await sha256hex(accessToken), consultant_recruitcrm_id: rec.consultant_recruitcrm_id, can_write: rec.can_write, is_admin: !!rec.is_admin, can_view_usage: !!rec.can_view_usage, label: "oauth-session", active: true });
+  await db.from("mcp_tokens").insert({ token_hash: await sha256hex(accessToken), consultant_recruitcrm_id: rec.consultant_recruitcrm_id, can_write: rec.can_write, is_admin: !!rec.is_admin, can_view_usage: !!rec.can_view_usage, can_view_audit: !!rec.can_view_audit, label: "oauth-session", active: true });
   return new Response(JSON.stringify({ access_token: accessToken, token_type: "Bearer", expires_in: 7776000, scope: "mcp" }), { headers: CORS });
 }
 async function handleRegister(req: Request): Promise<Response> {
