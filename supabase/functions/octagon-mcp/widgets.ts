@@ -440,6 +440,9 @@ function radar(axes,series,max,size,labels){var n=axes.length,c=size/2,r=c-(labe
 
 function list(items,line,max){return '<div class="li">'+items.slice(0,max||items.length).map(function(x){return '<div class="row">'+line(x)+'</div>'}).join('')+'</div>'}
 function rmNext(n){return '<div class="tile" style="margin-bottom:14px"><div class="l">Next'+(n.at?' · '+esc(n.at):'')+'</div><div style="font-weight:500;margin-top:4px">'+esc(n.what)+'</div>'+(n.detail?'<div class="s">'+esc(n.detail)+'</div>':'')+'<div class="s" style="font-style:italic">'+esc(n.why||'')+'</div>'+(n.fixed?'':'<button class="btn btn-p" style="margin-top:10px" data-act="run:'+esc(n.cmd)+'">Put in chat</button>')+'</div>'}
+// 3.109.0: when the plan was built and which feeds lag, and whether the inbox feeds it at all.
+function rmFresh(d){var f=d.freshness,o='';if(f){var b=(f.behind||[]).map(function(x){return esc(x.feed)+' up to '+N(x.minutes)+' min behind'});o+='<div class="note">As of '+esc(f.as_of)+(b.length?' · '+b.join(', '):' · everything up to date')+'</div>'}
+ if(d.inbox_connected===false)o+='<div class="note">Inbox not connected, so client replies are not in this plan.</div>';return o}
 function rmRow(i){return '<span>'+(i.at?'<span style="color:var(--o-text-3)">'+esc(i.at)+'</span> ':'')+esc(i.what)+(i.detail?'<br><span style="font-size:12px;color:var(--o-text-3)">'+esc(i.detail)+'</span>':'')+'</span>'+(i.fixed?'':'<button class="btn btn-g" data-act="run:'+esc(i.cmd)+'">Go</button>')}
 function rmTargets(d){var t=(d.targets||[]).filter(function(r){return r.target!=null}),red=d.now&&d.now.dow>=3;if(!t.length)return '<div class="note">No weekly targets for this desk.</div>';
  return '<div class="kpis">'+t.map(function(r){var sh=r.today_share,f=sh?Math.min(1,r.done_today/sh):1,bad=red&&r.behind;
@@ -575,18 +578,19 @@ team_insights:{title:function(){return 'Team insights'},cap:function(d){return w
   return o}}
 ,
 // 3.108.0: /roadmap. The Code-tab panel's plan, as a widget: next step, today's share of each target, the day by slot.
-roadmap:{title:function(){return 'Roadmap'},cap:function(d){return esc(d.consultant||'')+(d.slot?' · '+esc(d.slot.time)+' '+esc(d.slot.title):'')},
+roadmap:{title:function(){return 'Roadmap'},cap:function(d){return esc(d.consultant||'')+(d.slot?' · '+esc(d.slot.time)+' '+esc(d.slot.title):'')+(d.progress&&d.progress.total?' · '+N(d.progress.done)+' of '+N(d.progress.total)+' done':'')},
  sum:function(d){if(d.error)return '<div class="note" style="margin-top:0">'+esc(d.message||d.error)+'</div>';
   var o='';if(d.next)o+=rmNext(d.next);else o+='<div class="note" style="margin-top:0">Nothing pressing right now.</div>';
   o+=rmTargets(d);if(d.hint)o+='<div class="note">'+esc(d.hint)+'</div>';
   var up=(d.carried||[]).concat(d.now_items||[]).filter(function(i){return !i.more}).slice(0,3);
-  if(up.length)o+=sec('Also now')+list(up,rmRow);return o},
+  if(up.length)o+=sec('Also now')+list(up,rmRow);return o+rmFresh(d)},
  full:function(d){if(d.error)return null;var o=d.next?rmNext(d.next):'';o+=sec('Today')+rmTargets(d)+(d.hint?'<div class="note">'+esc(d.hint)+'</div>':'');
   if((d.carried||[]).length)o+=sec('Left from earlier')+list(d.carried,rmRow);
   if((d.now_items||[]).length)o+=sec('This slot',d.slot?esc(d.slot.time):'')+list(d.now_items,rmRow);
   (d.later||[]).forEach(function(g){o+=sec(esc(g.title),esc(g.slot))+list(g.items,rmRow)});
   if((d.done_today||[]).length)o+=sec('Done today')+list(d.done_today,function(x){return '<span>'+esc(x.summary)+(x.record?' <span style="color:var(--o-text-3)">'+esc(x.record)+(x.context?' · '+esc(x.context):'')+'</span>':'')+'</span><span class="tag">'+esc(x.time||'')+(x.via==='claude'?' · via Claude':'')+'</span>'});
-  if(d.partial)o+='<div class="note">'+esc(d.partial)+'</div>';return o}},
+  if((d.cleared||[]).length)o+=sec('Ticked off today')+list(d.cleared,function(w){return '<span style="color:var(--o-text-3)">'+esc(w)+'</span><span class="tag ok">done</span>'});
+  if(d.partial)o+='<div class="note">'+esc(d.partial)+'</div>';return o+rmFresh(d)}},
 // 3.107.0/3.108.0: the audit trail, Dale and Ollie only (the server refuses anyone else).
 activity_log:{title:function(){return 'Audit trail'},cap:function(d){var w=d.window||{};return esc(String(w.from_uk||'').slice(0,10))+(d.period==='this_week'||d.period==='last_week'||d.period==='custom'?' – '+esc(String(w.to_uk||'').slice(0,10))+' excl.':'')},
  sum:function(d){var p=d.by_person||[],busy=p.filter(function(x){return x.total>0}),quiet=p.filter(function(x){return !x.total&&!x.left}),t=d.totals||{};
