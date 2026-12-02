@@ -50,6 +50,8 @@ export function nice(name: unknown): string | undefined {
   const n = name.trim().replace(/\s+/g, " ");
   return n === n.toUpperCase() ? n.toLowerCase().replace(/(^|[\s'\-’])(\p{L})/gu, (_: string, a: string, c: string) => a + c.toUpperCase()) : n;
 }
+/** How names are compared when ticking off work: lower case, single spaces. */
+const key = (s: string) => s.toLowerCase().replace(/\s+/g, " ").trim();
 const gbp = (n: number | null) => (n === null ? "" : `£${Math.round(n).toLocaleString("en-GB")}`);
 const dmy = (iso: string | null) => (iso && /^\d{4}-\d{2}-\d{2}/.test(iso) ? `${iso.slice(8, 10)}/${iso.slice(5, 7)}/${iso.slice(0, 4)}` : "");
 
@@ -122,7 +124,8 @@ export function targetRows(row: any, today: Record<string, number>, now: UkNow):
     const share = target === null || left === 0 ? 0 : Math.ceil(Math.max(0, target - atStart) / left);
     const elapsed = Math.min(5, Math.max(1, now.dow));
     return { key, label, target, week, today_share: share, done_today: doneToday,
-      behind: target !== null && week < Math.floor((target * (elapsed - 1)) / 5), likely_untagged: num(m.likely_untagged) ?? 0 };
+      // Early-week gaps are expected: nobody is "behind" before Wednesday (same rule as the hint and the bar colour).
+      behind: target !== null && now.dow >= 3 && week < Math.floor((target * (elapsed - 1)) / 5), likely_untagged: num(m.likely_untagged) ?? 0 };
   });
 }
 
@@ -145,13 +148,15 @@ export function hint(rows: TargetRow[], now: UkNow): string {
 
 // ---------- the day ----------
 
-export type DayItem = { id: string; slot: number; at?: number; what: string; detail?: string; cmd: string; counts?: string; rank: number; isMore?: boolean; why: string };
+/** until: minutes past midnight after which a fixed-time step is no use (a pre-interview call is useful until the interview starts).
+ *  who / client: the candidate or company the step is about, so a call, note or move on them today ticks it off. */
+export type DayItem = { id: string; slot: number; at?: number; until?: number; who?: string; client?: string; what: string; detail?: string; cmd: string; counts?: string; rank: number; isMore?: boolean; why: string };
 
 const KIND_RANK: Record<string, number> = { offer: 0, prep: 1, unbooked: 2, feedback: 3, cv_chase: 4, bd: 5, cold_job: 6 };
 
 function queueItem(q: QueueItem): DayItem {
   const who = q.who ?? "the candidate", job = q.job ?? "the job", at = q.client ? ` at ${q.client}` : "";
-  const base = { id: q.key, detail: q.action, rank: KIND_RANK[q.kind] ?? 7 };
+  const base = { id: q.key, detail: q.action, rank: KIND_RANK[q.kind] ?? 7, who: q.who, client: q.client };
   switch (q.kind) {
     case "offer": return { ...base, slot: S.CANDIDATE_AM, what: `Call ${who} about the ${job} offer`, cmd: `/chase ${who}, ${job} offer`, why: "An offer that sits goes cold; a yes or a no frees the pipeline." };
     case "prep": return { ...base, slot: S.CANDIDATE_AM, what: `Prep ${who} for ${job}${at}`, cmd: `/interviewprep ${who}, ${job}`, why: "Prepared candidates convert to offers more often." };
@@ -204,6 +209,8 @@ export type RoadmapInput = {
   inboxHandle: number | null;
   ran: string[];
   done: any[];
+  /** Lower-cased names of candidates, contacts and companies this person called, noted, moved or edited today. */
+  touched?: string[];
   bdGap: number;
 };
 
@@ -212,6 +219,7 @@ const RAN_BY: Record<string, string[]> = { myday: ["my_day", "roadmap"], tagcall
 
 export function buildDay(input: RoadmapInput) {
   const { now, queue, schedule, hygiene, lapsed, inboxHandle, ran, done, bdGap } = input;
+  const touched = new Set((input.touched ?? []).map(key));
   const items: DayItem[] = [];
   const current = slotAt(now.minutes);
   const weekday = now.dow <= 5;
@@ -219,9 +227,9 @@ export function buildDay(input: RoadmapInput) {
 
   if (weekday && !didRun("tagcalls")) {
     const untagged = hygiene.find((h) => h.check === "untagged_calls_7d")?.count;
-    items.push({ id: "phase:tagcalls", slot: S.FOCUS, at: 15 * 60, what: "Tag today's calls", detail: untagged ? `${untagged} untagged in the last 7 days` : "Before the EOD email at 15:30", cmd: "/tagcalls", counts: "BD calls", rank: -1, why: "Only tagged Devyce calls count toward BD and client call targets." });
+    items.push({ id: "phase:tagcalls", slot: S.FOCUS, at: 15 * 60, until: 15 * 60 + 30, what: "Tag today's calls", detail: untagged ? `${untagged} untagged in the last 7 days` : "Before the EOD email at 15:30", cmd: "/tagcalls", counts: "BD calls", rank: -1, why: "Only tagged Devyce calls count toward BD and client call targets." });
   }
-  if (weekday && !didRun("eod")) items.push({ id: "phase:eod", slot: S.FOCUS, at: 15 * 60 + 10, what: "Check today's numbers", detail: "The EOD email goes to Dale automatically at 15:30", cmd: "/eod", rank: -1, why: "Your look at the day before Dale sees it." });
+  if (weekday && !didRun("eod")) items.push({ id: "phase:eod", slot: S.FOCUS, at: 15 * 60 + 10, until: 15 * 60 + 30, what: "Check today's numbers", detail: "The EOD email goes to Dale automatically at 15:30", cmd: "/eod", rank: -1, why: "Your look at the day before Dale sees it." });
   if (now.dow === 5) {
     if (!didRun("pushtell")) items.push({ id: "phase:pushtell", slot: S.BD, what: "Draft Push & Tell client updates", detail: "Clients with A and B grade jobs. Drafts only", cmd: "/pushtell", rank: 1, why: "The Friday update keeps clients close." });
     if (!didRun("week")) items.push({ id: "phase:week", slot: S.ADMIN, what: "Review your week", detail: "Before the EOW email at 15:30", cmd: "/week", rank: 0, why: "The week against targets." });
@@ -238,25 +246,25 @@ export function buildDay(input: RoadmapInput) {
     if (m.date !== now.date || m.minutes === null) continue;
     const who = m.who ?? "the candidate", job = m.job ?? "the job", where = [job, m.client].filter(Boolean).join(", ");
     const held = m.status === "held" || m.minutes + 60 <= now.minutes;
-    items.push({ id: `mtg:${m.id}`, slot: slotAt(m.minutes), at: m.minutes, what: `Interview: ${who}`, detail: `${where} · ${m.type.replace(/^Candidate - /, "")}`, cmd: `/interviewprep ${who}, ${job}`, rank: 0, why: "In the diary." });
+    items.push({ id: `mtg:${m.id}`, slot: slotAt(m.minutes), at: m.minutes, until: m.minutes + 60, what: `Interview: ${who}`, detail: `${where} · ${m.type.replace(/^Candidate - /, "")}`, cmd: `/interviewprep ${who}, ${job}`, rank: 0, why: "In the diary." });
     if (!held) {
       const before = Math.max(SLOTS[0].start, m.minutes - 30);
-      items.push({ id: `pre:${m.id}`, slot: slotAt(before), at: before, what: `Call ${who} before the interview`, detail: `${hhmm(m.minutes)} · ${where}`, cmd: `/interviewprep ${who}, ${job}`, rank: 0, why: "A five-minute call settles nerves and confirms the details." });
+      items.push({ id: `pre:${m.id}`, slot: slotAt(before), at: before, until: m.minutes, who: m.who, what: `Call ${who} before the interview`, detail: `${hhmm(m.minutes)} · ${where}`, cmd: `/interviewprep ${who}, ${job}`, rank: 0, why: "A five-minute call settles nerves and confirms the details." });
     } else {
-      items.push({ id: `fb:${m.id}`, slot: Math.max(S.CANDIDATE_PM, slotAt(m.minutes + 60)), what: `Get feedback on ${who}'s interview`, detail: `Interviewed ${hhmm(m.minutes)} · ${where}`, cmd: `/feedback ${who}, ${job}`, rank: 3, why: "Same-day feedback keeps both sides warm." });
+      items.push({ id: `fb:${m.id}`, slot: Math.max(S.CANDIDATE_PM, slotAt(m.minutes + 60)), who: m.who, what: `Get feedback on ${who}'s interview`, detail: `Interviewed ${hhmm(m.minutes)} · ${where}`, cmd: `/feedback ${who}, ${job}`, rank: 3, why: "Same-day feedback keeps both sides warm." });
     }
   }
   for (const m of schedule.feedbackDue) {
     const who = m.who ?? "the candidate", job = m.job ?? "the job";
-    items.push({ id: `fb:${m.id}`, slot: S.CANDIDATE_PM, what: `Get feedback on ${who}'s interview for ${job}`, detail: `Interviewed ${dmy(m.date)}${m.minutes !== null ? ` ${hhmm(m.minutes)}` : ""}, nothing logged since`, cmd: `/feedback ${who}, ${job}`, rank: 3, why: "Silence in the system: either log the feedback or chase it." });
+    items.push({ id: `fb:${m.id}`, slot: S.CANDIDATE_PM, who: m.who, what: `Get feedback on ${who}'s interview for ${job}`, detail: `Interviewed ${dmy(m.date)}${m.minutes !== null ? ` ${hhmm(m.minutes)}` : ""}, nothing logged since`, cmd: `/feedback ${who}, ${job}`, rank: 3, why: "Silence in the system: either log the feedback or chase it." });
   }
   for (const m of schedule.prepTomorrow) {
     const who = m.who ?? "the candidate";
-    items.push({ id: `prep:${m.id}`, slot: S.CANDIDATE_AM, what: `Prep ${who} for tomorrow's interview`, detail: [m.job, m.client, m.minutes !== null ? hhmm(m.minutes) : ""].filter(Boolean).join(" · "), cmd: `/interviewprep ${who}, ${m.job ?? ""}`.trim(), rank: 1, why: "Prep the day before, not the hour before." });
+    items.push({ id: `prep:${m.id}`, slot: S.CANDIDATE_AM, who: m.who, what: `Prep ${who} for tomorrow's interview`, detail: [m.job, m.client, m.minutes !== null ? hhmm(m.minutes) : ""].filter(Boolean).join(" · "), cmd: `/interviewprep ${who}, ${m.job ?? ""}`.trim(), rank: 1, why: "Prep the day before, not the hour before." });
   }
   for (const m of schedule.clientMeetings) {
     if (m.date !== now.date || m.minutes === null) continue;
-    items.push({ id: `cm:${m.id}`, slot: slotAt(m.minutes), at: m.minutes, what: m.title ?? `Client meeting${m.client ? `: ${m.client}` : ""}`, detail: m.type, cmd: `/account ${m.client ?? ""}`.trim(), rank: 0, why: "In the diary." });
+    items.push({ id: `cm:${m.id}`, slot: slotAt(m.minutes), at: m.minutes, until: m.minutes + 60, what: m.title ?? `Client meeting${m.client ? `: ${m.client}` : ""}`, detail: m.type, cmd: `/account ${m.client ?? ""}`.trim(), rank: 0, why: "In the diary." });
   }
   for (const h of hygiene) {
     if (h.check === "untagged_calls_7d") continue;
@@ -267,27 +275,50 @@ export function buildDay(input: RoadmapInput) {
   const bdLeft = Math.max(bdGap, lapsed.length ? 1 : 0);
   for (const l of [...lapsed].sort((a, b) => Number(b.untouched) - Number(a.untouched) || (b.wonValue ?? 0) - (a.wonValue ?? 0)).slice(0, Math.min(3, Math.max(2, bdLeft)))) {
     const facts = [l.placements !== null ? `${l.placements} placement${l.placements === 1 ? "" : "s"}` : "", l.wonValue ? `${gbp(l.wonValue)} won` : "", l.lastJob ? `last job ${dmy(l.lastJob)}` : ""].filter(Boolean).join(", ");
-    items.push({ id: `bd:${l.client}`, slot: S.BD, what: `Call ${l.client}`, detail: `${facts}${l.untouched ? ". No contact since their last job" : l.lastTouch ? `. Last touch ${dmy(l.lastTouch)}` : ""}`, cmd: `/account ${l.client}`, counts: "BD calls", rank: 5, why: "Lapsed clients know us and have paid us." });
+    items.push({ id: `bd:${l.client}`, slot: S.BD, client: l.client, what: `Call ${l.client}`, detail: `${facts}${l.untouched ? ". No contact since their last job" : l.lastTouch ? `. Last touch ${dmy(l.lastTouch)}` : ""}`, cmd: `/account ${l.client}`, counts: "BD calls", rank: 5, why: "Lapsed clients know us and have paid us." });
   }
 
   for (const f of followupsFromMoves(done)) items.push({ ...f, slot: current });
   for (const i of items) if (i.slot === S.LUNCH && i.at === undefined) i.slot = S.CANDIDATE_PM;
 
   const seen = new Set<string>();
-  const live = items.filter((i) => !seen.has(i.id) && seen.add(i.id));
+  const unique = items.filter((i) => !seen.has(i.id) && seen.add(i.id));
+  // Work already done today comes off the plan: a call, note, stage move or edit today on the
+  // candidate or company a step is about. Follow-ups from today's moves stay (the move is what made them).
+  const isDone = (i: DayItem) => !i.id.startsWith("fu:") && !i.id.startsWith("mtg:") && !i.id.startsWith("cm:") && !i.isMore
+    && ((!!i.who && touched.has(key(i.who))) || (!!i.client && touched.has(key(i.client))));
+  const cleared = unique.filter(isDone);
+  const live = unique.filter((i) => !isDone(i));
   const order = (a: DayItem, b: DayItem) => a.slot - b.slot || (a.at ?? 9999) - (b.at ?? 9999) || a.rank - b.rank;
   live.sort(order);
-  const actionable = live.filter((i) => i.at === undefined || i.at + 30 > now.minutes || i.id.startsWith("phase:"));
+  const deadline = (i: DayItem) => i.until ?? (i.at ?? 0) + 30;
+  const actionable = live.filter((i) => i.at === undefined || deadline(i) > now.minutes || i.id.startsWith("phase:"));
   const carried = actionable.filter((i) => i.slot < current).sort((a, b) => a.rank - b.rank || order(a, b));
   const nowItems = actionable.filter((i) => i.slot === current);
   const laterAll = actionable.filter((i) => i.slot > current);
-  const soon = actionable.filter((i) => i.at !== undefined && i.at >= now.minutes - 5 && i.at <= now.minutes + 30 && !i.id.startsWith("mtg:")).sort((a, b) => (a.at ?? 0) - (b.at ?? 0));
+  // Anything at a set time in the next 45 minutes, or overdue but still useful (a pre-interview call
+  // until the interview starts), always comes first. Before 3.109.0 an overdue call fell out of this
+  // once its time was 5 minutes past, and a 14-day-old offer chase took the slot instead.
+  const soon = actionable.filter((i) => i.at !== undefined && !i.id.startsWith("mtg:") && !i.id.startsWith("cm:")
+    && i.at <= now.minutes + 45 && deadline(i) > now.minutes).sort((a, b) => (a.at ?? 0) - (b.at ?? 0));
   const next = soon[0] ?? carried.filter((i) => i.rank <= 1 && !i.isMore)[0] ?? nowItems.find((i) => !i.isMore && !i.id.startsWith("mtg:")) ?? carried.find((i) => !i.isMore) ?? laterAll.find((i) => !i.isMore && !i.id.startsWith("mtg:")) ?? null;
-  return { items: actionable, current, next, carried, now: nowItems, later: laterAll };
+  return { items: actionable, current, next, carried, now: nowItems, later: laterAll, cleared };
 }
 
 /** The tool's answer: plain JSON the widget and Claude both read. Times as HH:MM, London. */
-export function roadmapPayload(consultant: string, now: UkNow, rows: TargetRow[], day: ReturnType<typeof buildDay>, done: any[]) {
+export type Freshness = { as_of: string; behind: { feed: string; minutes: number }[] };
+
+/** Feeds the plan reads, by the name people know them by. Only those 10+ minutes behind are named. */
+export function freshness(now: UkNow, entities: any[]): Freshness {
+  const label: Record<string, string> = { calls: "calls", notes: "notes", history_recent: "stage moves", meetings: "diary", candidates: "candidates", inbox: "inbox" };
+  const behind = (Array.isArray(entities) ? entities : [])
+    .filter((e: any) => label[e?.entity] && typeof e.minutes_stale === "number" && e.minutes_stale >= 10)
+    .map((e: any) => ({ feed: label[e.entity], minutes: e.minutes_stale }))
+    .sort((a, b) => b.minutes - a.minutes);
+  return { as_of: now.hhmm, behind };
+}
+
+export function roadmapPayload(consultant: string, now: UkNow, rows: TargetRow[], day: ReturnType<typeof buildDay>, done: any[], extra: { fresh?: Freshness; inboxConnected?: boolean | null } = {}) {
   const view = (i: DayItem) => ({ id: i.id, what: i.what, detail: i.detail ?? null, cmd: i.cmd, why: i.why, at: i.at !== undefined ? hhmm(i.at) : null, counts: i.counts ?? null, more: !!i.isMore, fixed: i.id.startsWith("mtg:") || i.id.startsWith("cm:") });
   const groups: { slot: string; title: string; items: any[] }[] = [];
   for (const i of day.later) {
@@ -308,6 +339,10 @@ export function roadmapPayload(consultant: string, now: UkNow, rows: TargetRow[]
     now_items: day.now.filter((i) => i.id !== day.next?.id).map(view),
     later: groups,
     total_steps: day.items.filter((i) => !i.id.startsWith("mtg:") && !i.isMore).length,
+    progress: { done: day.cleared.length, total: day.cleared.length + day.items.filter((i) => !i.id.startsWith("mtg:") && !i.id.startsWith("cm:") && !i.isMore).length },
+    cleared: day.cleared.map((i) => i.what),
+    freshness: extra.fresh ?? null,
+    inbox_connected: extra.inboxConnected ?? null,
     done_today: done.slice(0, 15).map((d: any) => ({ time: d.time_uk ?? null, summary: d.summary, record: d.record ?? null, context: d.context ?? null, via: d.via })),
   };
 }

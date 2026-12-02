@@ -25,12 +25,12 @@
 import { createClient } from "jsr:@supabase/supabase-js@2";
 import { graph, graphConfigured, mbx } from "../_shared/graph.ts";
 import { loadEow, renderEowHtml, eowSubject, EOW_THRESHOLDS } from "../_shared/eow.ts";
-import { buildDay, parseHygiene, parseLapsed, parseQueue, parseSchedule, roadmapPayload, targetRows, ukNow as roadmapNow } from "./roadmap.ts";
+import { buildDay, freshness, parseHygiene, parseLapsed, parseQueue, parseSchedule, roadmapPayload, targetRows, ukNow as roadmapNow } from "./roadmap.ts";
 import { MCP_APP_MIME, DASH_UI, SCORE_UI, CONFIRM_UI, REPORT_UI, MIXED_UI, DASHBOARD_WIDGET_HTML, SCORECARD_WIDGET_HTML, CONFIRM_WIDGET_HTML, REPORT_WIDGET_HTML, MIXED_WIDGET_HTML, WIDGET_RESOURCE_META, DASHBOARD_WIDGET_LINKED } from "./widgets.ts";
 const db = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!);
 const TOKEN = (Deno.env.get("RECRUIT_CRM_API_TOKEN") ?? Deno.env.get("RECRUITCRM_API_TOKEN") ?? "").trim();
 const BASE = "https://api.recruitcrm.io/v1";
-const SERVER = { name: "octagon-analytics", version: "3.108.0" };
+const SERVER = { name: "octagon-analytics", version: "3.109.0" };
 
 // 3.70.1: a 429 is retried twice (Retry-After honoured, capped at 5s). RecruitCRM rejects a
 // rate-limited request before acting on it, so this is safe for POSTs too. The token is shared with
@@ -4518,7 +4518,7 @@ async function runTool(name: string, args: any, req: Request, actor: any) {
     // A manager's own desk: name it, or data_hygiene and lapsed_clients default to the firm.
     const own = actor.sees_team ? { consultant: who } : {};
     const named = args?.consultant ? { consultant: who } : {};
-    const [kp, q, sch, hy, lp, today, inbox] = await Promise.all([
+    const [kp, q, sch, hy, lp, today, inbox, boxOn] = await Promise.all([
       quiet(runTool("weekly_kpis", {}, req, actor)),
       quiet(runTool("action_queue", named, req, actor)),
       quiet(runTool("schedule", { ...named, days_ahead: 2 }, req, actor), 4000),
@@ -4526,6 +4526,8 @@ async function runTool(name: string, args: any, req: Request, actor: any) {
       quiet(runTool("lapsed_clients", { ...own, limit: 5 }, req, actor)),
       (async () => { const { data } = await db.rpc("roadmap_today", { p_rid: Number(rid) }); return data; })().catch(() => null),
       args?.consultant ? Promise.resolve(null) : inboxSummary(actor.id).catch(() => null),
+      // 3.109.0: whether the desk's Octagon inbox is connected at all (most aren't, so client replies never reach the plan).
+      myMailbox(Number(rid)).then((b: any) => !!(b && b.enabled)).catch(() => null),
     ]);
     const now = roadmapNow(Date.now());
     const row = (kp?.consultants ?? []).find((c: any) => c?.name === who) ?? null;
@@ -4533,9 +4535,11 @@ async function runTool(name: string, args: any, req: Request, actor: any) {
     const bd = rows.find((r) => r.key === "bd_calls");
     const day = buildDay({ now, queue: parseQueue(q), schedule: parseSchedule(sch), hygiene: parseHygiene(hy), lapsed: parseLapsed(lp),
       inboxHandle: inbox?.never ?? null, ran: Array.isArray(today?.ran) ? today.ran : [], done: Array.isArray(today?.done) ? today.done : [],
+      touched: Array.isArray(today?.touched) ? today.touched : [],
       bdGap: bd ? Math.max(0, bd.today_share - bd.done_today) : 0 });
     const missing = [!kp && "KPIs", !q && "queue", !sch && "diary", !hy && "data checks", !lp && "lapsed clients", !today && "today's activity"].filter(Boolean);
-    return toolText({ ...roadmapPayload(who, now, rows, day, Array.isArray(today?.done) ? today.done : []),
+    return toolText({ ...roadmapPayload(who, now, rows, day, Array.isArray(today?.done) ? today.done : [],
+        { fresh: freshness(now, today?.feeds ?? []), inboxConnected: boxOn }),
       ...(missing.length ? { partial: `Could not load: ${missing.join(", ")}. The plan leaves those out.` } : {}),
       view_note: "Inline roadmap widget. Say the next step in one line (the what, and why it matters now); don't re-list the plan. Nudge, don't nag: if they're behind, say by how much once." });
   }
